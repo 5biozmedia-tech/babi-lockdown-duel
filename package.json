@@ -1,0 +1,9 @@
+{
+  "name": "babi-lockdown-duel",
+  "version": "1.0.0",
+  "description": "Relais WebSocket du mode duel de Babi Lockdown",
+  "main": "serveur.js",
+  "scripts": { "start": "node serveur.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}
