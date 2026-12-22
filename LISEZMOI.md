@@ -1,7 +1,7 @@
-# Serveur du mode duel — Babi Lockdown
+# Serveur du mode duel — RamBa !
 
 Petit relais WebSocket : il met deux joueurs en relation avec un code de 4 lettres
-et leur transmet les messages (positions, tirs, touches). Il ne calcule rien.
+et leur transmet les messages (positions, tirs, touches) après les avoir vérifiés.
 
 ## Tester sur ton PC (même Wi-Fi)
 1. Installe Node.js (https://nodejs.org, version LTS).
@@ -13,7 +13,31 @@ et leur transmet les messages (positions, tirs, touches). Il ne calcule rien.
 1. Mets ce dossier `serveur_duel` dans un dépôt GitHub.
 2. Sur render.com : New → Web Service → choisis le dépôt.
    - Runtime : Node · Build : `npm install` · Start : `npm start` · Plan : Free
-3. Render donne une adresse du type `https://babi-duel.onrender.com`.
-   Dans le jeu, champ « Serveur » : `wss://babi-duel.onrender.com`
+3. Render donne une adresse du type `https://ramba-duel.onrender.com`.
+   Dans le jeu, champ « Serveur » : `wss://ramba-duel.onrender.com`
 4. Offre gratuite : le serveur s'endort après 15 min sans joueur ;
    la première connexion peut alors prendre environ une minute.
+
+## Sécurité
+Chaque message est vérifié, borné et reconstruit ; rien n'est transmis tel quel. En cas de doute
+le serveur borne ou ignore, il n'expulse que les flots de messages.
+- Dégâts plafonnés selon l'arme, cadence, vitesse (une téléportation devient une course),
+  un mort ne tire pas, une seule mort par vie.
+- « Mode dieu » : si même le joueur le mieux protégé serait tombé et que sa mort n'arrive pas,
+  elle est comptée d'office (après 4 à 10 s).
+- Codes tirés au hasard cryptographique, essais limités ; un code expire après 15 min d'attente.
+- Plafonds : 500 connexions, 60 par adresse IP (large, car les opérateurs mobiles font sortir
+  beaucoup de joueurs par la même adresse).
+
+Réglages facultatifs (variables d'environnement) : `MAX_CONNEXIONS`, `MAX_PAR_IP`,
+`ESSAIS_PAR_IP`, `CREATIONS_PAR_IP`, `ATTENTE_MS`, `SANS_PARTIE_MS`, `APRES_PARTIE_MS`,
+`PARTIE_MUETTE_MS`, `PARTIE_MAX_MS`. `PROXY=1` : lire l'adresse du joueur dans les en-têtes
+(automatique sur Render ; à ne pas mettre sans proxy devant).
+
+**À tenir à jour avec le jeu** : dans `serveur.js`, `ARMES` et `MUNITIONS_MAX` (scripts/arsenal.gd),
+`PERSOS` (aussi dans scripts/reseau_duel.gd), `VICTOIRE` et `VITESSE_MAX`. Une arme plus forte
+ajoutée au jeu mais pas ici verrait ses dégâts rabotés.
+
+Ce qui reste possible pour un tricheur, faute de simulation sur le serveur : viser tout seul,
+voir à travers les murs, annoncer une touche sans ligne de vue, prétendre avoir une meilleure arme
+ou le meilleur gilet, faire semblant de laguer.

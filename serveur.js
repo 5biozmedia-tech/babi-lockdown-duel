@@ -1,86 +1,512 @@
-// Relais du mode duel de Babi Lockdown.
+// Relais du mode duel de RamBa.
 // Un joueur crée une partie (il reçoit un code de 4 lettres), l'autre la rejoint avec ce code.
-// Le serveur ne calcule rien : il transmet les messages d'un joueur à l'autre.
+// Le serveur ne fait confiance à personne : chaque message est vérifié, borné et reconstruit
+// avant de partir chez l'adversaire. En cas de doute on borne ou on ignore, on n'expulse pas
+// (un téléphone sur un mauvais réseau envoie ses messages par paquets : ce n'est pas un tricheur).
 const http = require("http");
+const { randomInt } = require("crypto");
 const { WebSocketServer } = require("ws");
 
+const reglage = (nom, defaut) => {
+  const n = Number(process.env[nom]);
+  return Number.isFinite(n) && n > 0 ? n : defaut;
+};
 const PORT = process.env.PORT || 8090;
-const parties = new Map(); // code -> { hote, invite }
+const MAX_CONNEXIONS = reglage("MAX_CONNEXIONS", 500);
+// Large exprès : en Côte d'Ivoire, beaucoup de joueurs sortent par la même adresse (opérateurs mobiles)
+const MAX_PAR_IP = reglage("MAX_PAR_IP", 60);
+const ESSAIS_PAR_IP = reglage("ESSAIS_PAR_IP", 60); // codes faux d'affilée, puis un par seconde
+const CREATIONS_PAR_IP = reglage("CREATIONS_PAR_IP", 40); // puis une toutes les 2 s
+const SANS_PARTIE_MS = reglage("SANS_PARTIE_MS", 60_000); // connecté sans rien demander
+const APRES_PARTIE_MS = reglage("APRES_PARTIE_MS", 300_000); // resté sur l'écran de fin
+const ATTENTE_MS = reglage("ATTENTE_MS", 15 * 60_000); // code créé, personne ne vient
+const PARTIE_MUETTE_MS = reglage("PARTIE_MUETTE_MS", 180_000); // plus aucune position reçue
+const PARTIE_MAX_MS = reglage("PARTIE_MAX_MS", 2 * 3600_000);
+// Derrière un proxy (Render définit RENDER), l'adresse du joueur est dans un en-tête ; sinon on ne le lit pas
+const DERRIERE_PROXY = !!(process.env.RENDER || process.env.PROXY);
 
-const serveurHttp = http.createServer((req, res) => {
+const VICTOIRE = 5; // comme duel_arene.gd
+const TAILLE_MAX = 2048; // le plus long message du jeu fait environ 200 octets
+
+// ---------- Armes (recopiées de scripts/arsenal.gd : à tenir à jour ensemble) ----------
+// [degats, plombs, cadence]
+const ARMES = {
+  ak: [26, 1, 0.1], pm: [18, 1, 0.067], pompe: [13, 8, 0.42], dmr: [58, 1, 0.36], carabine: [22, 1, 0.08],
+  pmc: [23, 1, 0.085], bullpup: [21, 1, 0.075], pms: [18, 1, 0.075], assaut762: [36, 1, 0.125], mitr: [21, 1, 0.07],
+  auto12: [10, 8, 0.2], verrou: [92, 1, 1.15], mitl: [32, 1, 0.095], anti: [150, 1, 0.9],
+};
+const MUNITIONS_MAX = 1.35; // balles perforantes
+const POING = { corps: 70 * MUNITIONS_MAX, tete: 100, cadence: 0.055 }; // revolver / automatique 9
+const CHANGEMENT_ARME = 0.22; // changer d'arme ramène l'attente entre deux tirs à 0,22 s (joueur.gd)
+const PLAFONDS = Object.fromEntries(
+  Object.entries(ARMES).map(([id, [degats, plombs, cadence]]) => {
+    const corps = degats * plombs * MUNITIONS_MAX;
+    const tete = Math.max(corps * 2.5, id === "ak" || id === "dmr" ? 100 : 60); // comme adversaire.gd
+    return [id, { corps, tete, cadence }];
+  })
+);
+
+// Personnages connus de toutes les versions du jeu (à compléter quand on en ajoute un)
+const PERSOS = new Set(["lockerman_hd", "lockerman_combat_hd", "koadra", "garde",
+  "lockerman", "lockerman_combat", "lockerman_mh_chauffeur", "lockerman_mh_combat"]);
+
+const VITESSE_MAX = 14; // m/s ; le jeu ne dépasse pas 10 m/s à pied
+const AVANCE_MAX = 16; // m rattrapés d'un coup
+
+// ---------- Outils ----------
+
+const maintenant = () => performance.now();
+
+// Seau de jetons : `taille` d'avance, rempli de `debit` par seconde
+class Seau {
+  constructor(taille, debit) {
+    Object.assign(this, { taille, debit, reste: taille, t: maintenant() });
+  }
+  remplir() {
+    const t = maintenant();
+    this.reste = Math.min(this.taille, this.reste + ((t - this.t) / 1000) * this.debit);
+    this.t = t;
+    return this.reste;
+  }
+  prendre(n = 1) {
+    if (this.remplir() < n) return false;
+    this.reste -= n;
+    return true;
+  }
+}
+
+const estObjet = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+const borner = (x, min, max) => Math.min(max, Math.max(min, x));
+const arrondi = (x) => Math.round(x * 100) / 100;
+const nombre = (x, defaut = 0) => (typeof x === "number" && Number.isFinite(x) ? x : defaut);
+const vecteur = (x) => (Array.isArray(x) && x.length === 3 && x.every((n) => typeof n === "number" && Number.isFinite(n)) ? x : null);
+
+function nomPropre(x) {
+  if (typeof x !== "string") return "Joueur";
+  const n = x
+    .slice(0, 200)
+    .normalize("NFC")
+    .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "") // caractères de contrôle, invisibles, sens d'écriture inversé
+    .replace(/(\p{M})\p{M}+/gu, "$1") // accents empilés
+    .replace(/\s+/gu, " ")
+    .trim();
+  return Array.from(n).slice(0, 16).join("").trim() || "Joueur";
+}
+
+const persoPropre = (x, defaut) => (typeof x === "string" && PERSOS.has(x) ? x : defaut);
+
+function adresseDe(req) {
+  let ip = req.socket.remoteAddress || "?";
+  if (DERRIERE_PROXY) {
+    // cf-connecting-ip est réécrit par le proxy. À défaut, le premier maillon de x-forwarded-for : un
+    // tricheur peut le falsifier (il n'échappe alors qu'aux limites par adresse, pas aux globales),
+    // alors que prendre le dernier mettrait tous les joueurs dans le même sac.
+    const annonce = req.headers["cf-connecting-ip"] || String(req.headers["x-forwarded-for"] || "").split(",")[0];
+    if (annonce) ip = String(annonce).trim().slice(0, 45);
+  }
+  ip = ip.replace(/^::ffff:/i, "").toLowerCase();
+  return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip; // IPv6 : un abonné a tout un /64
+}
+
+// ---------- État ----------
+
+const parties = new Map(); // code -> { hote, invite, debut, carteDite, finie }
+const adresses = new Map(); // ip -> { connexions, essais, creations }
+
+function fichePour(ip) {
+  let f = adresses.get(ip);
+  if (!f) adresses.set(ip, (f = { connexions: 0, essais: new Seau(ESSAIS_PAR_IP, 1), creations: new Seau(CREATIONS_PAR_IP, 1 / 2) }));
+  return f;
+}
+
+const serveurHttp = http.createServer({ headersTimeout: 10_000, requestTimeout: 15_000, maxHeaderSize: 8192 }, (req, res) => {
   // Page de contrôle (et réveil du serveur gratuit)
-  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end(`Babi Lockdown · relais duel · ${parties.size} partie(s) en cours\n`);
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { Connection: "close" });
+    return res.end();
+  }
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" });
+  res.end(`RamBa ! · relais duel · ${parties.size} partie(s) en cours\n`);
 });
-const wss = new WebSocketServer({ server: serveurHttp });
+serveurHttp.maxConnections = MAX_CONNEXIONS * 2;
+serveurHttp.on("clientError", (_e, prise) => prise.destroy());
+
+const wss = new WebSocketServer({
+  server: serveurHttp,
+  maxPayload: TAILLE_MAX,
+  maxFragments: 16,
+  maxBufferedChunks: 1024,
+  perMessageDeflate: false,
+  verifyClient: ({ req }, repondre) => {
+    if (wss.clients.size >= MAX_CONNEXIONS) return repondre(false, 503, "Serveur plein");
+    if ((adresses.get(adresseDe(req))?.connexions || 0) >= MAX_PAR_IP) return repondre(false, 429, "Trop de connexions");
+    repondre(true);
+  },
+});
+wss.on("error", (e) => console.error("Serveur WebSocket :", e.message));
 
 function nouveauCode() {
   const lettres = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // sans I ni O (confusion avec 1 et 0)
   let code;
   do {
-    code = Array.from({ length: 4 }, () => lettres[Math.floor(Math.random() * lettres.length)]).join("");
+    code = Array.from({ length: 4 }, () => lettres[randomInt(lettres.length)]).join("");
   } while (parties.has(code));
   return code;
 }
 
-function envoyer(ws, objet) {
-  if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(objet));
+function envoyer(ws, objet, important = true) {
+  if (!ws || ws.readyState !== ws.OPEN) return;
+  // Un joueur qui ne lit plus ne doit pas remplir la mémoire : positions et tirs sautés, puis coupure
+  if (ws.bufferedAmount > 1_000_000) return ws.terminate();
+  if (!important && ws.bufferedAmount > 64_000) return;
+  ws.send(JSON.stringify(objet));
 }
 
-wss.on("connection", (ws) => {
-  ws.vivant = true;
-  ws.on("pong", () => (ws.vivant = true));
+const erreur = (ws, msg) => envoyer(ws, { t: "erreur", msg });
+const autreDe = (partie, ws) => (partie.hote === ws ? partie.invite : partie.hote);
 
-  ws.on("message", (donnees) => {
-    let m;
-    try {
-      m = JSON.parse(donnees.toString());
-    } catch {
+function joueurNeuf() {
+  return {
+    score: 0,
+    etat: "vivant", // "vivant", "mort", "retour" (réapparition reçue trop tôt, retardée)
+    mortA: 0,
+    position: null, // dernière position transmise
+    etatA: 0, // date de la dernière position reçue
+    arme: "ak", // 0.6.1 n'envoie pas "w" : elle n'a que l'AK
+    poingVu: 30, // positions reçues depuis la dernière fois avec l'arme de poing en main
+    metres: { reste: AVANCE_MAX, t: maintenant() },
+    credit: new Seau(3, 1), // secondes de tir : trois d'avance pour les réseaux qui hoquettent
+    tirs: new Seau(60, 22),
+    etats: new Seau(200, 30),
+    coupA: -1e9, // dernier coup reçu
+    du: null, // aurait dû tomber : { t, etats }
+    absorbe: 0, // une mort en retard, déjà comptée d'office, sera ignorée jusqu'à cette date
+    ...vieNeuve(),
+  };
+}
+
+// Vie du joueur le mieux protégé possible (tenue de démineur + plaques, casque intégral, trousse)
+const vieNeuve = () => ({ vie: 100, armure: 145 });
+
+function quitterPartie(ws) {
+  const partie = ws.code && parties.get(ws.code);
+  ws.code = null;
+  ws.libreDepuis = maintenant();
+  if (!partie || (partie.hote !== ws && partie.invite !== ws)) return;
+  const autre = autreDe(partie, ws);
+  parties.delete(partie.code);
+  if (autre) {
+    envoyer(autre, { t: "parti" });
+    autre.code = null;
+    autre.aJoue = true;
+    autre.libreDepuis = maintenant();
+  }
+}
+
+// ---------- Avant la partie ----------
+
+function creer(ws, m) {
+  const ancienne = ws.code && parties.get(ws.code);
+  if (ancienne && ancienne.invite) return; // déjà en plein duel
+  if (!ws.fiche.creations.prendre()) return erreur(ws, "Trop de parties créées. Attends un instant.");
+  quitterPartie(ws); // une seule partie en attente par joueur
+  const code = nouveauCode();
+  parties.set(code, { code, hote: ws, invite: null, debut: maintenant(), carteDite: false, finie: false });
+  ws.code = code;
+  ws.profil = { nom: nomPropre(m.nom), perso: persoPropre(m.perso, "lockerman_hd") };
+  envoyer(ws, { t: "code", code });
+}
+
+function codeRate(ws, msg) {
+  ws.fiche.essais.prendre();
+  erreur(ws, msg);
+  if (++ws.rates > 10) expulser(ws, "Trop d'essais"); // le jeu rouvre une connexion à chaque essai
+}
+
+function rejoindre(ws, m) {
+  const mienne = ws.code && parties.get(ws.code);
+  if (mienne && mienne.invite) return;
+  if (ws.fiche.essais.remplir() < 1) return erreur(ws, "Trop d'essais. Attends un instant.");
+  const code = typeof m.code === "string" ? m.code.slice(0, 16).toUpperCase().trim() : "";
+  const partie = parties.get(code);
+  if (!partie || partie === mienne || partie.hote.readyState !== ws.OPEN) {
+    return codeRate(ws, "Aucune partie avec ce code.");
+  }
+  if (partie.invite) {
+    return codeRate(ws, "Cette partie est déjà complète.");
+  }
+  quitterPartie(ws);
+  partie.invite = ws;
+  partie.debut = maintenant();
+  ws.code = code;
+  ws.profil = { nom: nomPropre(m.nom), perso: persoPropre(m.perso, "koadra") };
+  partie.hote.joueur = joueurNeuf();
+  ws.joueur = joueurNeuf();
+  // Chacun reçoit le profil de l'autre ; l'hôte apparaît au point 0, l'invité au point 1
+  envoyer(partie.hote, { t: "adversaire", ...ws.profil, place: 0 });
+  envoyer(ws, { t: "adversaire", ...partie.hote.profil, place: 1 });
+}
+
+// ---------- Pendant la partie ----------
+
+function deplacer(j, p) {
+  // La position transmise suit la position annoncée sans dépasser la vitesse maximale : une
+  // téléportation devient une course. Après un silence du réseau, l'avance gagnée s'use en 2 s,
+  // le temps de rejouer les positions arrivées en paquet.
+  const t = maintenant();
+  const dt = (t - j.metres.t) / 1000;
+  const m = j.metres;
+  m.t = t;
+  if (m.reste > AVANCE_MAX) m.reste = AVANCE_MAX + (m.reste - AVANCE_MAX) * Math.exp(-dt * 1.5);
+  if (m.reste < AVANCE_MAX || dt > 1) m.reste += dt * VITESSE_MAX;
+  const cible = [borner(p[0], -100, 100), borner(p[1], -20, 60), borner(p[2], -100, 100)];
+  if (j.position) {
+    const ecart = cible.map((c, i) => c - j.position[i]);
+    const d = Math.hypot(...ecart);
+    const permis = Math.max(0, Math.min(d, m.reste));
+    m.reste -= permis;
+    if (d > permis) for (let i = 0; i < 3; i++) cible[i] = j.position[i] + (ecart[i] * permis) / d;
+  }
+  j.position = cible;
+  return cible.map(arrondi);
+}
+
+function recevoirEtat(partie, ws, autre, m) {
+  const j = ws.joueur;
+  const p = vecteur(m.p);
+  if (!p) return faute(ws);
+  if (!j.etats.prendre()) return;
+  j.etatA = maintenant();
+  if (j.du) j.du.etats++;
+  if (typeof m.w === "string" && Object.hasOwn(ARMES, m.w)) j.arme = m.w;
+  j.poingVu = m.f === true ? j.poingVu + 1 : 0;
+  const v = vecteur(m.v) || [0, 0, 0];
+  const sol = Math.hypot(v[0], v[2]);
+  const k = sol > VITESSE_MAX ? VITESSE_MAX / sol : 1;
+  const propre = {
+    t: "etat",
+    p: deplacer(j, p),
+    r: arrondi(nombre(m.r) % (2 * Math.PI)),
+    v: [arrondi(v[0] * k), arrondi(borner(v[1], -40, 15)), arrondi(v[2] * k)],
+    a: m.a === true,
+    f: m.f === true,
+    c: m.c === true,
+    s: m.s !== false,
+  };
+  if (m.w !== undefined) propre.w = j.arme;
+  envoyer(autre, propre, false);
+}
+
+function recevoirTouche(partie, ws, autre, m) {
+  const j = ws.joueur;
+  const lui = autre.joueur;
+  let degats = nombre(m.degats, -1);
+  if (degats <= 0) return faute(ws);
+  // Un mort ne tire pas, on ne touche ni un mort ni quelqu'un qui n'est pas encore dans l'arène
+  if (j.etat !== "vivant" || lui.etat !== "vivant" || !j.position || !lui.position) return;
+  const tete = m.tete === true;
+  const arme = PLAFONDS[j.arme];
+  const zone = tete ? "tete" : "corps";
+  // L'arme de poing compte si elle était en main dans les deux dernières secondes
+  const poing = j.poingVu < 30;
+  const cadence = Math.min(arme.cadence, poing ? POING.cadence : 9, CHANGEMENT_ARME);
+  if (!j.credit.prendre(cadence * 0.85)) return;
+  degats = Math.min(degats, Math.max(arme[zone], poing ? POING[zone] : 0));
+  encaisser(lui, degats);
+  envoyer(autre, { t: "touche", degats, tete });
+}
+
+function encaisser(j, degats) {
+  // On suit la vie du joueur le mieux protégé possible : si même lui serait tombé, il doit annoncer sa mort
+  const t = maintenant();
+  const repos = (t - j.coupA) / 1000 - 2;
+  if (repos > 0) j.vie = Math.min(100, j.vie + repos * 24);
+  j.coupA = t;
+  degats *= 0.82;
+  const pris = Math.min(j.armure, degats * 0.75);
+  j.armure -= pris;
+  j.vie -= degats - pris;
+  if (j.vie <= -50 && !j.du) j.du = { t, etats: 0 };
+}
+
+function recevoirMort(partie, ws, autre) {
+  const j = ws.joueur;
+  const t = maintenant();
+  if (t < j.absorbe) {
+    j.absorbe = 0; // sa mort avait déjà été comptée d'office
+    return;
+  }
+  // On ne meurt que des balles de l'autre, et une seule fois par vie
+  if (j.etat !== "vivant" || t - j.coupA > 60_000) return;
+  tuer(partie, ws, autre);
+}
+
+function tuer(partie, ws, autre) {
+  const j = ws.joueur;
+  Object.assign(j, { etat: "mort", mortA: maintenant(), du: null });
+  autre.joueur.score++;
+  if (autre.joueur.score >= VICTOIRE) partie.finie = true;
+  envoyer(autre, { t: "mort" });
+}
+
+function recevoirReapparu(partie, ws) {
+  const j = ws.joueur;
+  if (j.etat !== "mort") return;
+  // Le jeu attend 3 s ; si le réseau a tassé les messages (ou s'il triche), on retient un peu l'annonce
+  const reste = 2000 - (maintenant() - j.mortA);
+  if (reste <= 0) return revivre(partie, ws);
+  j.etat = "retour";
+  setTimeout(() => {
+    if (parties.get(partie.code) === partie && j.etat === "retour") revivre(partie, ws);
+  }, reste);
+}
+
+function revivre(partie, ws) {
+  const j = ws.joueur;
+  Object.assign(j, vieNeuve(), { etat: "vivant", du: null, position: null });
+  envoyer(autreDe(partie, ws), { t: "reapparu" });
+}
+
+function recevoirCarte(partie, ws, autre, m) {
+  // Seul l'hôte choisit le terrain, une seule fois ; un nom inconnu donne le chantier dans tous les jeux
+  if (ws !== partie.hote || partie.carteDite) return;
+  partie.carteDite = true;
+  const id = typeof m.id === "string" && /^[a-z0-9_]{1,24}$/.test(m.id) ? m.id : "chantier";
+  envoyer(autre, { t: "carte", id, nuit: m.nuit === true });
+}
+
+function faute(ws) {
+  // Messages que le jeu n'envoie jamais : au bout de 100, ce n'est pas le jeu
+  if (++ws.fautes > 100) expulser(ws, "Messages invalides");
+}
+
+function expulser(ws, raison) {
+  ws.close(1008, raison);
+  setTimeout(() => ws.terminate(), 1000); // sans attendre qu'il veuille bien raccrocher
+}
+
+function recevoir(ws, donnees, binaire) {
+  if (ws.readyState !== ws.OPEN) return;
+  // Le jeu envoie au plus 55 messages par seconde ; 1500 d'avance couvrent une longue coupure
+  if (!ws.debit.prendre()) return expulser(ws, "Trop de messages");
+  let m;
+  try {
+    m = binaire ? null : JSON.parse(donnees.toString());
+  } catch {
+    m = null;
+  }
+  if (!estObjet(m)) return faute(ws);
+  if (m.t === "creer") return creer(ws, m);
+  if (m.t === "rejoindre") return rejoindre(ws, m);
+  const partie = ws.code && parties.get(ws.code);
+  if (!partie || !partie.invite) return; // l'autre vient de partir : les derniers messages se perdent
+  const autre = autreDe(partie, ws);
+  switch (m.t) {
+    case "etat":
+      return recevoirEtat(partie, ws, autre, m);
+    case "tir":
+      if (ws.joueur.etat === "vivant" && ws.joueur.tirs.prendre()) envoyer(autre, { t: "tir" }, false);
       return;
-    }
-    if (m.t === "creer") {
-      const code = nouveauCode();
-      parties.set(code, { hote: ws, invite: null });
-      ws.code = code;
-      ws.profil = { nom: m.nom || "Joueur", perso: m.perso || "lockerman" };
-      envoyer(ws, { t: "code", code });
-    } else if (m.t === "rejoindre") {
-      const code = String(m.code || "").toUpperCase().trim();
-      const partie = parties.get(code);
-      if (!partie) return envoyer(ws, { t: "erreur", msg: "Aucune partie avec ce code." });
-      if (partie.invite) return envoyer(ws, { t: "erreur", msg: "Cette partie est déjà complète." });
-      partie.invite = ws;
-      ws.code = code;
-      ws.profil = { nom: m.nom || "Joueur", perso: m.perso || "koadra" };
-      // Chacun reçoit le profil de l'autre ; l'hôte apparaît au point 0, l'invité au point 1
-      envoyer(partie.hote, { t: "adversaire", ...ws.profil, place: 0 });
-      envoyer(ws, { t: "adversaire", ...partie.hote.profil, place: 1 });
-    } else if (ws.code) {
-      // Tout le reste (position, tirs, touches, morts...) part chez l'adversaire
-      const partie = parties.get(ws.code);
-      if (!partie) return;
-      const autre = partie.hote === ws ? partie.invite : partie.hote;
-      if (autre && autre.readyState === autre.OPEN) autre.send(donnees.toString());
+    case "touche":
+      return recevoirTouche(partie, ws, autre, m);
+    case "mort":
+      return recevoirMort(partie, ws, autre);
+    case "reapparu":
+      return recevoirReapparu(partie, ws);
+    case "carte":
+      return recevoirCarte(partie, ws, autre, m);
+    default:
+      faute(ws); // dont les faux messages du serveur : "code", "adversaire", "parti", "erreur"
+  }
+}
+
+wss.on("connection", (ws, req) => {
+  ws.ip = adresseDe(req);
+  ws.fiche = fichePour(ws.ip);
+  ws.fiche.connexions++;
+  ws.manques = 0;
+  ws.fautes = 0;
+  ws.rates = 0;
+  ws.code = null;
+  ws.aJoue = false;
+  ws.libreDepuis = maintenant();
+  ws.debit = new Seau(1500, 120);
+  ws.on("pong", () => (ws.manques = 0));
+  ws.on("error", () => ws.terminate()); // trame invalide ou trop grosse : sans ceci, tout le serveur tombe
+  ws.on("message", (donnees, binaire) => {
+    ws.manques = 0;
+    try {
+      recevoir(ws, donnees, binaire);
+    } catch (e) {
+      console.error("Message ignoré :", e);
     }
   });
-
   ws.on("close", () => {
-    const partie = ws.code && parties.get(ws.code);
-    if (!partie) return;
-    const autre = partie.hote === ws ? partie.invite : partie.hote;
-    envoyer(autre, { t: "parti" });
-    parties.delete(ws.code);
-    if (autre) autre.code = null;
+    ws.fiche.connexions--;
+    quitterPartie(ws);
   });
 });
 
-// Connexions mortes (téléphone sorti du réseau) : on les ferme
+// ---------- Surveillance ----------
+
+function surveillerJoueur(partie, ws) {
+  const j = ws.joueur;
+  const t = maintenant();
+  if (j.du) {
+    // Il aurait dû tomber et continue de jouer (ou se tait) : sa mort est comptée d'office.
+    // Si elle n'était qu'en retard, elle sera absorbée à son arrivée.
+    const attente = t - j.du.t;
+    if ((attente > 4000 && j.du.etats >= 60) || attente > 10_000) {
+      j.absorbe = t + 20_000;
+      tuer(partie, ws, autreDe(partie, ws));
+    }
+  } else if (j.etat === "mort" && t - j.mortA > (j.absorbe > t ? 3000 : 8000) && t - j.etatA < 1000) {
+    revivre(partie, ws); // il joue sans avoir annoncé son retour : il redevient une cible
+  }
+}
+
 setInterval(() => {
-  wss.clients.forEach((ws) => {
-    if (!ws.vivant) return ws.terminate();
-    ws.vivant = false;
-    ws.ping();
-  });
+  const t = maintenant();
+  for (const partie of [...parties.values()]) {
+    const { hote, invite } = partie;
+    if (!invite) {
+      if (t - partie.debut > ATTENTE_MS) {
+        erreur(hote, "Personne n'est venu : le code a expiré. Crée une nouvelle partie.");
+        quitterPartie(hote);
+      }
+      continue;
+    }
+    if (!partie.finie) {
+      surveillerJoueur(partie, hote);
+      if (!partie.finie) surveillerJoueur(partie, invite);
+    }
+    const dernier = Math.max(partie.debut, hote.joueur.etatA, invite.joueur.etatA);
+    if (t - dernier > PARTIE_MUETTE_MS || t - partie.debut > PARTIE_MAX_MS) {
+      hote.close(1000, "Partie terminée");
+      invite.close(1000, "Partie terminée");
+    }
+  }
+  for (const ws of wss.clients) {
+    if (!ws.code && t - ws.libreDepuis > (ws.aJoue ? APRES_PARTIE_MS : SANS_PARTIE_MS)) ws.close(1000, "Inactif");
+  }
+}, 500);
+
+// Connexions mortes (téléphone sorti du réseau) : on les ferme ; adresses oubliées une fois leurs seaux pleins
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (++ws.manques > 2) ws.terminate();
+    else if (ws.readyState === ws.OPEN) ws.ping();
+  }
+  for (const [ip, f] of adresses) {
+    if (f.connexions <= 0 && f.essais.remplir() >= f.essais.taille && f.creations.remplir() >= f.creations.taille) adresses.delete(ip);
+  }
 }, 20000);
+
+process.on("SIGTERM", () => {
+  // Redémarrage de l'hébergeur : on prévient les joueurs
+  for (const ws of wss.clients) ws.close(1001, "Redémarrage");
+  serveurHttp.close();
+  setTimeout(() => process.exit(0), 1000);
+});
 
 serveurHttp.listen(PORT, () => console.log(`Relais duel prêt sur le port ${PORT}`));
