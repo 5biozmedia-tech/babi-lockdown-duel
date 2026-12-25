@@ -25,6 +25,9 @@ le serveur borne ou ignore, il n'expulse que les flots de messages.
   un mort ne tire pas, une seule mort par vie.
 - « Mode dieu » : si même le joueur le mieux protégé serait tombé et que sa mort n'arrive pas,
   elle est comptée d'office (après 4 à 10 s).
+- Terrain borné à 45 m du centre et 14 m de haut : personne ne vole ni ne tire du dehors.
+- Aucun coup pendant le compte à rebours de l'arrivée en véhicule, ni quand le tireur cache sa position.
+- Changements d'arme limités (chacun fait reconstruire un modèle dans le jeu d'en face).
 - Codes tirés au hasard cryptographique, essais limités ; un code expire après 15 min d'attente.
 - Plafonds : 500 connexions, 60 par adresse IP (large, car les opérateurs mobiles font sortir
   beaucoup de joueurs par la même adresse).
@@ -35,7 +38,8 @@ Réglages facultatifs (variables d'environnement) : `MAX_CONNEXIONS`, `MAX_PAR_I
 (automatique sur Render ; à ne pas mettre sans proxy devant).
 
 **À tenir à jour avec le jeu** : dans `serveur.js`, `ARMES` et `MUNITIONS_MAX` (scripts/arsenal.gd),
-`PERSOS` (aussi dans scripts/reseau_duel.gd), `VICTOIRE` et `VITESSE_MAX`. Une arme plus forte
+`PERSOS` (aussi dans scripts/reseau_duel.gd), `TENUES`, `ACCESSOIRES`, `VICTOIRE`, `VITESSE_MAX`,
+`BORD` et `HAUT` (un terrain plus grand ou plus haut). Une arme plus forte
 ajoutée au jeu mais pas ici verrait ses dégâts rabotés.
 
 Ce qui reste possible pour un tricheur, faute de simulation sur le serveur : viser tout seul,

@@ -48,10 +48,28 @@ const PLAFONDS = Object.fromEntries(
 
 // Personnages connus de toutes les versions du jeu (à compléter quand on en ajoute un)
 const PERSOS = new Set(["lockerman_hd", "lockerman_combat_hd", "koadra", "garde",
+  "zito", "awa", "seka", "adjoua", "koffi", "fofana",
   "lockerman", "lockerman_combat", "lockerman_mh_chauffeur", "lockerman_mh_combat"]);
 
-const VITESSE_MAX = 14; // m/s ; le jeu ne dépasse pas 10 m/s à pied
+// Les jeux d'avant le 25/12/2026 n'annoncent pas de version ("v"). Les plus vieux (0.6.1, 0.6.2) chargent
+// le personnage reçu sans le vérifier : on ne leur parle que de ceux qu'ils connaissent, sans tenue.
+const VERSION_TENUES = 2;
+const PERSOS_RECENTS = new Set(["zito", "awa", "seka", "adjoua", "koffi", "fofana"]);
+// Ce que LockerMan porte (scripts/arsenal.gd, TENUES et ACCESSOIRES) : seulement pour l'apparence
+const TENUES = new Set(["costume", "rue", "guerrier_korhogo", "guerrier_baoule"]);
+const ACCESSOIRES = new Set(["aucun", "sacoche", "etole", "bonnet", "cartouchiere", "etuis", "chasseur"]);
+
+const VITESSE_MAX = 14; // m/s ; le jeu ne dépasse pas 11,7 m/s à pied
 const AVANCE_MAX = 16; // m rattrapés d'un coup
+// Tous les terrains tiennent dans 36 m autour du centre, de -1,5 à 8 m de haut : personne ne vole ni ne tire du dehors.
+// Un terrain plus grand ou plus haut dans duel_cartes.gd : agrandir ici aussi
+const BORD = 45;
+const BAS = -6;
+const HAUT = 14;
+// Le compte à rebours après l'arrivée en véhicule (duel_arene.gd, 3 x 0,9 s) : aucun coup n'y compte
+const VERSION_VEHICULES = 3;
+const REBOURS_MS = 2500;
+const SILENCE_MAX_MS = 1500; // le jeu envoie sa position 15 fois par seconde, toujours avant ses tirs
 
 // ---------- Outils ----------
 
@@ -94,6 +112,30 @@ function nomPropre(x) {
 }
 
 const persoPropre = (x, defaut) => (typeof x === "string" && PERSOS.has(x) ? x : defaut);
+const parmi = (liste, x, defaut) => (typeof x === "string" && liste.has(x) ? x : defaut);
+
+function profilPropre(m, defaut) {
+  return {
+    nom: nomPropre(m.nom),
+    perso: persoPropre(m.perso, defaut),
+    defaut, // montré aux anciens jeux à la place d'un personnage qu'ils n'ont pas
+    version: Number.isInteger(m.v) ? borner(m.v, 1, 99) : 1,
+    tenue: parmi(TENUES, m.tenue, "costume"),
+    accessoire: parmi(ACCESSOIRES, m.accessoire, "aucun"),
+    plaques: m.plaques === true, // gilet à plaques visible par-dessus la tenue
+    // Le véhicule de son arrivée. Le jeu qui le reçoit le compare à sa propre liste (vehicules.gd). Vide : ancien jeu
+    vehicule: typeof m.vehicule === "string" && /^[a-z0-9_]{1,24}$/.test(m.vehicule) ? m.vehicule : "",
+  };
+}
+
+function profilPour(lecteur, p) {
+  if (lecteur.version < VERSION_TENUES) return { nom: p.nom, perso: PERSOS_RECENTS.has(p.perso) ? p.defaut : p.perso };
+  // v : la version de son jeu. Les deux jeux prennent les nouveaux terrains seulement si chacun les a.
+  const vu = { nom: p.nom, perso: p.perso, v: p.version };
+  if (p.perso === "lockerman_hd") Object.assign(vu, { tenue: p.tenue, accessoire: p.accessoire, plaques: p.plaques });
+  if (p.vehicule) vu.vehicule = p.vehicule;
+  return vu;
+}
 
 function adresseDe(req) {
   let ip = req.socket.remoteAddress || "?";
@@ -171,6 +213,8 @@ function joueurNeuf() {
     etat: "vivant", // "vivant", "mort", "retour" (réapparition reçue trop tôt, retardée)
     mortA: 0,
     position: null, // dernière position transmise
+    entre: false, // a envoyé sa première position de la partie
+    armes: new Seau(3, 0.5), // changements d'arme principale (l'autre jeu reconstruit le modèle à chaque fois)
     etatA: 0, // date de la dernière position reçue
     arme: "ak", // 0.6.1 n'envoie pas "w" : elle n'a que l'AK
     poingVu: 30, // positions reçues depuis la dernière fois avec l'arme de poing en main
@@ -211,9 +255,9 @@ function creer(ws, m) {
   if (!ws.fiche.creations.prendre()) return erreur(ws, "Trop de parties créées. Attends un instant.");
   quitterPartie(ws); // une seule partie en attente par joueur
   const code = nouveauCode();
-  parties.set(code, { code, hote: ws, invite: null, debut: maintenant(), carteDite: false, finie: false });
+  parties.set(code, { code, hote: ws, invite: null, debut: maintenant(), carteDite: false, finie: false, ouvre: Infinity });
   ws.code = code;
-  ws.profil = { nom: nomPropre(m.nom), perso: persoPropre(m.perso, "lockerman_hd") };
+  ws.profil = profilPropre(m, "lockerman_hd");
   envoyer(ws, { t: "code", code });
 }
 
@@ -239,12 +283,12 @@ function rejoindre(ws, m) {
   partie.invite = ws;
   partie.debut = maintenant();
   ws.code = code;
-  ws.profil = { nom: nomPropre(m.nom), perso: persoPropre(m.perso, "koadra") };
+  ws.profil = profilPropre(m, "koadra");
   partie.hote.joueur = joueurNeuf();
   ws.joueur = joueurNeuf();
   // Chacun reçoit le profil de l'autre ; l'hôte apparaît au point 0, l'invité au point 1
-  envoyer(partie.hote, { t: "adversaire", ...ws.profil, place: 0 });
-  envoyer(ws, { t: "adversaire", ...partie.hote.profil, place: 1 });
+  envoyer(partie.hote, { t: "adversaire", ...profilPour(partie.hote.profil, ws.profil), place: 0 });
+  envoyer(ws, { t: "adversaire", ...profilPour(ws.profil, partie.hote.profil), place: 1 });
 }
 
 // ---------- Pendant la partie ----------
@@ -259,7 +303,7 @@ function deplacer(j, p) {
   m.t = t;
   if (m.reste > AVANCE_MAX) m.reste = AVANCE_MAX + (m.reste - AVANCE_MAX) * Math.exp(-dt * 1.5);
   if (m.reste < AVANCE_MAX || dt > 1) m.reste += dt * VITESSE_MAX;
-  const cible = [borner(p[0], -100, 100), borner(p[1], -20, 60), borner(p[2], -100, 100)];
+  const cible = [borner(p[0], -BORD, BORD), borner(p[1], BAS, HAUT), borner(p[2], -BORD, BORD)];
   if (j.position) {
     const ecart = cible.map((c, i) => c - j.position[i]);
     const d = Math.hypot(...ecart);
@@ -277,8 +321,15 @@ function recevoirEtat(partie, ws, autre, m) {
   if (!p) return faute(ws);
   if (!j.etats.prendre()) return;
   j.etatA = maintenant();
+  if (!j.entre) {
+    j.entre = true;
+    if (autre.joueur.entre) {
+      const arrivee = [ws, autre].every((x) => x.profil.vehicule && x.profil.version >= VERSION_VEHICULES);
+      partie.ouvre = j.etatA + (arrivee ? REBOURS_MS : 0);
+    }
+  }
   if (j.du) j.du.etats++;
-  if (typeof m.w === "string" && Object.hasOwn(ARMES, m.w)) j.arme = m.w;
+  if (typeof m.w === "string" && m.w !== j.arme && Object.hasOwn(ARMES, m.w) && j.armes.prendre()) j.arme = m.w;
   j.poingVu = m.f === true ? j.poingVu + 1 : 0;
   const v = vecteur(m.v) || [0, 0, 0];
   const sol = Math.hypot(v[0], v[2]);
@@ -304,6 +355,9 @@ function recevoirTouche(partie, ws, autre, m) {
   if (degats <= 0) return faute(ws);
   // Un mort ne tire pas, on ne touche ni un mort ni quelqu'un qui n'est pas encore dans l'arène
   if (j.etat !== "vivant" || lui.etat !== "vivant" || !j.position || !lui.position) return;
+  // Ni pendant le compte à rebours, ni en cachant sa position
+  const t = maintenant();
+  if (t < partie.ouvre || t - j.etatA > SILENCE_MAX_MS) return;
   const tete = m.tete === true;
   const arme = PLAFONDS[j.arme];
   const zone = tete ? "tete" : "corps";
