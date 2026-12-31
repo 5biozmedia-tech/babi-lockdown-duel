@@ -1,9 +1,9 @@
 {
-  "name": "babi-lockdown-duel",
+  "name": "ramba-duel",
   "version": "1.0.0",
-  "description": "Relais WebSocket du mode duel de Babi Lockdown",
+  "description": "Relais WebSocket du mode duel de RamBa",
   "main": "serveur.js",
   "scripts": { "start": "node serveur.js" },
   "engines": { "node": ">=18" },
-  "dependencies": { "ws": "^8.18.0" }
+  "dependencies": { "ws": "^8.23.1" }
 }

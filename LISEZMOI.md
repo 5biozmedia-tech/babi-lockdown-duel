@@ -30,10 +30,16 @@ le serveur borne ou ignore, il n'expulse que les flots de messages.
 - Changements d'arme limités (chacun fait reconstruire un modèle dans le jeu d'en face).
 - Codes tirés au hasard cryptographique, essais limités ; un code expire après 15 min d'attente.
 - Plafonds : 500 connexions, 60 par adresse IP (large, car les opérateurs mobiles font sortir
-  beaucoup de joueurs par la même adresse).
+  beaucoup de joueurs par la même adresse), 15 parties en attente par adresse. Presque plein (400 connexions),
+  un code sans adversaire expire après 3 min au lieu de 15.
+- Une page web ne peut pas se connecter : l'en-tête « Origin » est refusé (vérifié : le jeu PC n'en envoie pas ; Android utilise le même moteur, mais fais un duel avec un téléphone juste après la mise en ligne).
+- Duel gagné : plus aucun tir ni aucune touche transmis. Un joueur réapparu qui tait sa position 15 s perd la partie.
+- Le jeu annonce son départ (« quitter ») ; après une coupure nette, l'autre l'apprend en 30 à 40 s.
+- `ws` 8.23.1 au minimum : les versions d'avant 8.23.0 ont des failles qui font tomber le serveur.
+  Toujours déposer `package.json` et `package-lock.json` avec `serveur.js`.
 
 Réglages facultatifs (variables d'environnement) : `MAX_CONNEXIONS`, `MAX_PAR_IP`,
-`ESSAIS_PAR_IP`, `CREATIONS_PAR_IP`, `ATTENTE_MS`, `SANS_PARTIE_MS`, `APRES_PARTIE_MS`,
+`ESSAIS_PAR_IP`, `CREATIONS_PAR_IP`, `ATTENTES_PAR_IP`, `ATTENTE_MS`, `ATTENTE_PLEIN_MS`, `SANS_PARTIE_MS`, `APRES_PARTIE_MS`,
 `PARTIE_MUETTE_MS`, `PARTIE_MAX_MS`. `PROXY=1` : lire l'adresse du joueur dans les en-têtes
 (automatique sur Render ; à ne pas mettre sans proxy devant).
 

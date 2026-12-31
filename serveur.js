@@ -19,7 +19,9 @@ const ESSAIS_PAR_IP = reglage("ESSAIS_PAR_IP", 60); // codes faux d'affilée, pu
 const CREATIONS_PAR_IP = reglage("CREATIONS_PAR_IP", 40); // puis une toutes les 2 s
 const SANS_PARTIE_MS = reglage("SANS_PARTIE_MS", 60_000); // connecté sans rien demander
 const APRES_PARTIE_MS = reglage("APRES_PARTIE_MS", 300_000); // resté sur l'écran de fin
+const ATTENTES_PAR_IP = reglage("ATTENTES_PAR_IP", 15); // parties créées qui attendent encore quelqu'un
 const ATTENTE_MS = reglage("ATTENTE_MS", 15 * 60_000); // code créé, personne ne vient
+const ATTENTE_PLEIN_MS = reglage("ATTENTE_PLEIN_MS", 3 * 60_000); // la même, quand le serveur est presque plein
 const PARTIE_MUETTE_MS = reglage("PARTIE_MUETTE_MS", 180_000); // plus aucune position reçue
 const PARTIE_MAX_MS = reglage("PARTIE_MAX_MS", 2 * 3600_000);
 // Derrière un proxy (Render définit RENDER), l'adresse du joueur est dans un en-tête ; sinon on ne le lit pas
@@ -69,6 +71,7 @@ const HAUT = 14;
 // Le compte à rebours après l'arrivée en véhicule (duel_arene.gd, 3 x 0,9 s) : aucun coup n'y compte
 const VERSION_VEHICULES = 3;
 const REBOURS_MS = 2500;
+const RETOUR_MUET_MS = 15_000; // réapparu sans jamais redonner sa position : personne ne pourrait plus le toucher
 const SILENCE_MAX_MS = 1500; // le jeu envoie sa position 15 fois par seconde, toujours avant ses tirs
 
 // ---------- Outils ----------
@@ -180,6 +183,9 @@ const wss = new WebSocketServer({
   maxBufferedChunks: 1024,
   perMessageDeflate: false,
   verifyClient: ({ req }, repondre) => {
+    // Seuls les navigateurs envoient « Origin » : une page web ne doit pas se servir du relais avec ses visiteurs
+    // (une version du jeu dans le navigateur devrait être autorisée ici)
+    if (req.headers.origin) return repondre(false, 403, "Refusé");
     if (wss.clients.size >= MAX_CONNEXIONS) return repondre(false, 503, "Serveur plein");
     if ((adresses.get(adresseDe(req))?.connexions || 0) >= MAX_PAR_IP) return repondre(false, 429, "Trop de connexions");
     repondre(true);
@@ -213,6 +219,7 @@ function joueurNeuf() {
     etat: "vivant", // "vivant", "mort", "retour" (réapparition reçue trop tôt, retardée)
     mortA: 0,
     position: null, // dernière position transmise
+    revenuA: 0, // date de la dernière réapparition
     entre: false, // a envoyé sa première position de la partie
     armes: new Seau(3, 0.5), // changements d'arme principale (l'autre jeu reconstruit le modèle à chaque fois)
     etatA: 0, // date de la dernière position reçue
@@ -254,6 +261,9 @@ function creer(ws, m) {
   if (ancienne && ancienne.invite) return; // déjà en plein duel
   if (!ws.fiche.creations.prendre()) return erreur(ws, "Trop de parties créées. Attends un instant.");
   quitterPartie(ws); // une seule partie en attente par joueur
+  let attentes = 0;
+  for (const p of parties.values()) if (!p.invite && p.hote.fiche === ws.fiche) attentes++;
+  if (attentes >= ATTENTES_PAR_IP) return erreur(ws, "Trop de parties en attente. Réessaie dans quelques minutes.");
   const code = nouveauCode();
   parties.set(code, { code, hote: ws, invite: null, debut: maintenant(), carteDite: false, finie: false, ouvre: Infinity });
   ws.code = code;
@@ -417,7 +427,7 @@ function recevoirReapparu(partie, ws) {
 
 function revivre(partie, ws) {
   const j = ws.joueur;
-  Object.assign(j, vieNeuve(), { etat: "vivant", du: null, position: null });
+  Object.assign(j, vieNeuve(), { etat: "vivant", du: null, position: null, revenuA: maintenant() });
   envoyer(autreDe(partie, ws), { t: "reapparu" });
 }
 
@@ -452,8 +462,10 @@ function recevoir(ws, donnees, binaire) {
   if (!estObjet(m)) return faute(ws);
   if (m.t === "creer") return creer(ws, m);
   if (m.t === "rejoindre") return rejoindre(ws, m);
+  if (m.t === "quitter") return quitterPartie(ws); // l'autre le sait tout de suite, sans attendre la fin de la connexion
   const partie = ws.code && parties.get(ws.code);
   if (!partie || !partie.invite) return; // l'autre vient de partir : les derniers messages se perdent
+  if (partie.finie && m.t !== "etat") return; // le duel est gagné : plus de tirs, de touches ni de morts
   const autre = autreDe(partie, ws);
   switch (m.t) {
     case "etat":
@@ -506,6 +518,10 @@ wss.on("connection", (ws, req) => {
 function surveillerJoueur(partie, ws) {
   const j = ws.joueur;
   const t = maintenant();
+  if (j.etat === "vivant" && !j.position && j.revenuA && t - j.revenuA > RETOUR_MUET_MS) {
+    quitterPartie(ws); // il perd la partie : l'autre n'a plus à l'attendre
+    return ws.close(1000, "Absent");
+  }
   if (j.du) {
     // Il aurait dû tomber et continue de jouer (ou se tait) : sa mort est comptée d'office.
     // Si elle n'était qu'en retard, elle sera absorbée à son arrivée.
@@ -521,10 +537,11 @@ function surveillerJoueur(partie, ws) {
 
 setInterval(() => {
   const t = maintenant();
+  const attenteMax = wss.clients.size > MAX_CONNEXIONS * 0.8 ? Math.min(ATTENTE_MS, ATTENTE_PLEIN_MS) : ATTENTE_MS;
   for (const partie of [...parties.values()]) {
     const { hote, invite } = partie;
     if (!invite) {
-      if (t - partie.debut > ATTENTE_MS) {
+      if (t - partie.debut > attenteMax) {
         erreur(hote, "Personne n'est venu : le code a expiré. Crée une nouvelle partie.");
         quitterPartie(hote);
       }
@@ -532,8 +549,9 @@ setInterval(() => {
     }
     if (!partie.finie) {
       surveillerJoueur(partie, hote);
-      if (!partie.finie) surveillerJoueur(partie, invite);
+      if (!partie.finie && parties.get(partie.code) === partie) surveillerJoueur(partie, invite);
     }
+    if (parties.get(partie.code) !== partie) continue; // elle vient de s'arrêter
     const dernier = Math.max(partie.debut, hote.joueur.etatA, invite.joueur.etatA);
     if (t - dernier > PARTIE_MUETTE_MS || t - partie.debut > PARTIE_MAX_MS) {
       hote.close(1000, "Partie terminée");
@@ -548,13 +566,14 @@ setInterval(() => {
 // Connexions mortes (téléphone sorti du réseau) : on les ferme ; adresses oubliées une fois leurs seaux pleins
 setInterval(() => {
   for (const ws of wss.clients) {
-    if (++ws.manques > 2) ws.terminate();
+    // En duel, 30 à 40 s sans réponse. En attente, plus d'une minute : il est peut-être en train d'envoyer son code
+    if (++ws.manques > (parties.get(ws.code)?.invite ? 3 : 7)) ws.terminate();
     else if (ws.readyState === ws.OPEN) ws.ping();
   }
   for (const [ip, f] of adresses) {
     if (f.connexions <= 0 && f.essais.remplir() >= f.essais.taille && f.creations.remplir() >= f.creations.taille) adresses.delete(ip);
   }
-}, 20000);
+}, 10_000);
 
 process.on("SIGTERM", () => {
   // Redémarrage de l'hébergeur : on prévient les joueurs
