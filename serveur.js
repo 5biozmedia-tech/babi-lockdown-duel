@@ -58,7 +58,7 @@ const PERSOS = new Set(["lockerman_hd", "lockerman_combat_hd", "koadra", "garde"
 const VERSION_TENUES = 2;
 const PERSOS_RECENTS = new Set(["zito", "awa", "seka", "adjoua", "koffi", "fofana"]);
 // Ce que LockerMan porte (scripts/arsenal.gd, TENUES et ACCESSOIRES) : seulement pour l'apparence
-const TENUES = new Set(["costume", "rue", "guerrier_korhogo", "guerrier_baoule"]);
+const TENUES = new Set(["costume", "jean", "rue", "guerrier_korhogo", "guerrier_baoule"]);
 const ACCESSOIRES = new Set(["aucun", "sacoche", "etole", "bonnet", "cartouchiere", "etuis", "chasseur"]);
 
 const VITESSE_MAX = 14; // m/s ; le jeu ne dépasse pas 11,7 m/s à pied
@@ -126,6 +126,7 @@ function profilPropre(m, defaut) {
     tenue: parmi(TENUES, m.tenue, "costume"),
     accessoire: parmi(ACCESSOIRES, m.accessoire, "aucun"),
     plaques: m.plaques === true, // gilet à plaques visible par-dessus la tenue
+    lunettes: m.lunettes === true, // ses lunettes noires, avec ou sans autre accessoire
     // Le véhicule de son arrivée. Le jeu qui le reçoit le compare à sa propre liste (vehicules.gd). Vide : ancien jeu
     vehicule: typeof m.vehicule === "string" && /^[a-z0-9_]{1,24}$/.test(m.vehicule) ? m.vehicule : "",
   };
@@ -136,6 +137,7 @@ function profilPour(lecteur, p) {
   // v : la version de son jeu. Les deux jeux prennent les nouveaux terrains seulement si chacun les a.
   const vu = { nom: p.nom, perso: p.perso, v: p.version };
   if (p.perso === "lockerman_hd") Object.assign(vu, { tenue: p.tenue, accessoire: p.accessoire, plaques: p.plaques });
+  if (p.lunettes && p.perso.startsWith("lockerman")) vu.lunettes = true;
   if (p.vehicule) vu.vehicule = p.vehicule;
   return vu;
 }
